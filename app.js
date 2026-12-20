@@ -354,41 +354,91 @@ function shrink(file) {
     img.src = url;
   });
 }
+/* One photo per request. Big batches ran past the time limit and started over on the next model. */
+const nameKey = n => n.toLowerCase().replace(/[^a-z0-9 ]/g, '').trim().replace(/([^s])s$/, '$1');
 function scanSheet() {
   let place = ui.place === 'All' ? 'Fridge' : ui.place;
-  let shots = [];
+  let shots = []; // { src, state: wait | reading | done | failed, n, why }
   let busy = '';
-  let error = '';
+  let reading = false;
   let alive = true;
+  let awake = null;
+  const found = new Map();
   const body = h('div', { class: 'stack' });
   const add = async e => {
     const files = [...e.target.files];
     busy = 'Getting photos ready'; paint();
     for (const f of files) {
-      if (shots.length >= 8) { toast('Eight photos at a time is the limit.'); break; }
-      try { shots.push(await shrink(f)); } catch (x) { toast(x.message); }
+      if (shots.length >= 15) { toast('Fifteen photos at a time is the limit.'); break; }
+      try { shots.push({ src: await shrink(f), state: 'wait', n: 0, why: '' }); } catch (x) { toast(x.message); }
     }
     busy = ''; paint();
   };
+  const merge = list => list.forEach(x => {
+    const k = x.id || nameKey(x.name);
+    const had = found.get(k);
+    if (!had) { found.set(k, x); return; }
+    had.sure = had.sure || x.sure;
+    if (x.status === 'have') had.status = 'have'; // a full one in another photo wins
+  });
   const go = async () => {
-    busy = 'Reading ' + plural(shots.length, 'photo') + '. This usually takes 10 to 20 seconds.'; error = ''; paint();
-    try {
-      const r = await api('scan', { place, images: shots.map(s => ({ mime: 'image/jpeg', data: s.split(',')[1] })) });
-      if (alive) reviewSheet(r);
-    } catch (x) { busy = ''; error = x.message; paint(); }
+    reading = true;
+    try { awake = await navigator.wakeLock.request('screen'); } catch (x) { awake = null; } // keeps the phone from sleeping mid-scan
+    for (const s of shots) {
+      if (!alive) break;
+      if (s.state === 'done') continue;
+      s.state = 'reading'; s.why = ''; paint();
+      try {
+        const r = await api('scan', { place, already: [...found.values()].map(x => x.name), images: [{ mime: 'image/jpeg', data: s.src.split(',')[1] }] });
+        s.state = 'done'; s.n = r.found.length;
+        merge(r.found);
+      } catch (x) { s.state = 'failed'; s.why = x.message; }
+      paint();
+    }
+    reading = false;
+    if (awake) awake.release().catch(() => {});
+    if (!alive) return;
+    if (shots.every(s => s.state === 'done')) finish(); else paint();
   };
-  const paint = () => body.replaceChildren(...[
-    seg('Place', S.places.map(p => [p, p]), place, v => { if (!busy) { place = v; paint(); } }),
-    error && h('div', { class: 'oops', role: 'alert' }, error),
-    shots.length > 0 && h('div', { class: 'thumbs' }, shots.map((s, i) => h('div', {}, h('img', { src: s, alt: 'Photo ' + (i + 1) }),
-      !busy && h('button', { 'aria-label': 'Remove photo ' + (i + 1), onclick: () => { shots.splice(i, 1); paint(); } }, h('span', {}, icon('x', 14)))))),
-    busy ? spin(busy) : h('label', { class: 'drop' }, icon('scan', 32), shots.length ? 'Add more photos' : 'Take or choose photos',
-      h('span', { class: 'soft small', style: 'font-weight:400' }, 'One photo per shelf, close enough to read labels. Open the drawers too.'),
-      h('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Take or choose photos', onchange: add })),
-    !busy && shots.length > 0 && h('button', { class: 'btn main wide', onclick: go }, 'Read ' + plural(shots.length, 'photo')),
-  ].filter(Boolean));
+  const finish = () => {
+    const all = [...found.values()];
+    const ids = new Set(all.map(x => x.id));
+    // With a photo unread, "did not spot" would be a guess, so it is left out.
+    const missing = shots.every(s => s.state === 'done') ? inStock().filter(i => i.place === place && !ids.has(i.id)).map(i => ({ id: i.id, name: i.name })) : [];
+    reviewSheet({ place, found: all, missing });
+  };
+  const badge = s => s.state === 'reading' ? h('span', { class: 'mark' }, h('span', { class: 'spin' }))
+    : s.state === 'done' ? h('span', { class: 'mark ok' }, icon('tick', 22), String(s.n))
+      : s.state === 'failed' ? h('span', { class: 'mark bad' }, 'Not read') : null;
+  const say = { wait: 'waiting', reading: 'being read', done: 'read', failed: 'not read' };
+  const paint = () => {
+    if (!alive) return;
+    const doneCount = shots.filter(s => s.state === 'done').length;
+    const failed = shots.filter(s => s.state === 'failed');
+    const started = reading || doneCount > 0 || failed.length > 0;
+    const now = shots.findIndex(s => s.state === 'reading') + 1;
+    const top = body.parentNode ? body.parentNode.scrollTop : 0;
+    body.replaceChildren(...[
+      !started && seg('Place', S.places.map(p => [p, p]), place, v => { if (!busy) { place = v; paint(); } }),
+      shots.length > 0 && h('div', { class: 'thumbs' + (started ? ' live' : '') }, shots.map((s, i) => h('div', { class: s.state },
+        h('img', { src: s.src, alt: 'Photo ' + (i + 1) + (started ? ', ' + say[s.state] : '') }), badge(s),
+        !busy && !started && h('button', { 'aria-label': 'Remove photo ' + (i + 1), onclick: () => { shots.splice(i, 1); paint(); } }, h('span', {}, icon('x', 14)))))),
+      busy && spin(busy),
+      reading && h('div', { role: 'status' }, h('h3', {}, 'Reading photo ' + now + ' of ' + shots.length), h('p', { class: 'soft small' }, 'Usually 5 to 10 seconds each. Keep this open.')),
+      started && found.size > 0 && h('div', { class: 'stack', style: 'gap:8px' }, h('p', { class: 'small soft' }, plural(found.size, 'item') + ' so far'),
+        h('div', { class: 'items' }, [...found.values()].reverse().map(x => h('span', { class: 'item' }, x.name)))),
+      !reading && failed.length > 0 && h('div', { class: 'oops', role: 'alert' }, plural(failed.length, 'photo') + ' could not be read. ' + failed[0].why),
+      !reading && failed.length > 0 && h('div', { class: found.size ? 'two' : 'stack' }, h('button', { class: 'btn main', onclick: go }, 'Try again'),
+        found.size > 0 && h('button', { class: 'btn', onclick: finish }, 'Use what it found')),
+      !busy && !started && h('label', { class: 'drop' }, icon('scan', 32), shots.length ? 'Add more photos' : 'Take or choose photos',
+        h('span', { class: 'soft small', style: 'font-weight:400' }, 'One photo per shelf, close enough to read labels. Open the drawers too.'),
+        h('input', { type: 'file', accept: 'image/*', multiple: true, 'aria-label': 'Take or choose photos', onchange: add })),
+      !busy && !started && shots.length > 0 && h('button', { class: 'btn main wide', onclick: go }, 'Read ' + plural(shots.length, 'photo')),
+    ].filter(Boolean));
+    if (body.parentNode) body.parentNode.scrollTop = top;
+  };
   paint();
-  sheet('Scan a shelf', body, { sticky: true, onclose: () => { alive = false; } });
+  sheet('Scan a shelf', body, { sticky: true, onclose: () => { alive = false; if (awake) awake.release().catch(() => {}); } });
 }
 function reviewSheet(r) {
   const fresh = r.found.filter(x => x.isNew);
