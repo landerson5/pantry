@@ -49,14 +49,17 @@ function readLink(hash) {
 }
 async function api(action, data) {
   const url = window.PANTRY_API || 'https://script.google.com/macros/s/' + link.s + '/exec';
+  const slow = action === 'say' || action === 'ideas' || action === 'scan';
+  const stop = new AbortController();
+  const clock = setTimeout(() => stop.abort(), slow ? 200000 : 45000);
   let out;
   try {
     // A plain string body keeps this a "simple" request, which is the only kind Apps Script answers across sites.
-    const res = await fetch(url, { method: 'POST', body: JSON.stringify(Object.assign({ key: link.k, who: link.u, action }, data)) });
+    const res = await fetch(url, { method: 'POST', signal: stop.signal, body: JSON.stringify(Object.assign({ key: link.k, who: link.u, action }, data)) });
     out = await res.json();
   } catch (e) {
-    throw new Error(navigator.onLine === false ? 'You are offline.' : 'Could not reach the server. Try again.');
-  }
+    throw new Error(navigator.onLine === false ? 'You are offline.' : stop.signal.aborted ? 'That took too long. Try again.' : 'Could not reach the server. Try again.');
+  } finally { clearTimeout(clock); }
   if (!out.ok) { const e = new Error(out.error || 'Something went wrong.'); e.code = out.code; throw e; }
   return out;
 }
@@ -187,7 +190,7 @@ function editSheet(it) {
       h('label', { class: 'field' }, 'Shelf', select(S.categories, d.category, v => { d.category = v; }))),
     toggle('Ready to eat with no prep', d.ready, v => { d.ready = v; }),
     toggle('Always keep stocked (goes on the list when low)', d.staple, v => { d.staple = v; }),
-    h('button', { class: 'btn main wide', type: 'submit' }, it.id ? 'Save' : 'Add to ' + 'kitchen'),
+    h('button', { class: 'btn main wide', type: 'submit' }, it.id ? 'Save' : 'Add to kitchen'),
     it.id && h('button', { class: 'btn wide', type: 'button', onclick: () => { shut(); change([{ op: 'drop', id: it.id }]); } }, 'Delete (added by mistake)')));
 }
 
@@ -215,7 +218,7 @@ function eatView() {
       hasRules && seg('Who is eating', [['both', 'Everyone'], ['me', 'Just me']], ui.only, v => { ui.only = v; draw(); }),
       h('button', { class: 'btn main wide', type: 'submit', disabled: ui.thinking }, ui.thinking ? 'Thinking' : 'Get ideas')),
     ui.ideaError && h('div', { class: 'oops section', role: 'alert' }, ui.ideaError),
-    ui.thinking && spin('Looking through ' + plural(inStock().length, 'item') + '. This can take 20 seconds.'),
+    ui.thinking && spin('Looking through ' + plural(inStock().length, 'item') + '. This usually takes about 10 seconds.'),
     GROUPS.map(([g, title, sub]) => {
       const cards = ui.thinking ? [] : list.map((x, i) => [x, i]).filter(([x]) => x.group === g);
       const grab = g === 'now' && ready.length > 0;
@@ -367,7 +370,7 @@ function scanSheet() {
     busy = ''; paint();
   };
   const go = async () => {
-    busy = 'Reading ' + plural(shots.length, 'photo') + '. This can take a minute.'; error = ''; paint();
+    busy = 'Reading ' + plural(shots.length, 'photo') + '. This usually takes 10 to 20 seconds.'; error = ''; paint();
     try {
       const r = await api('scan', { place, images: shots.map(s => ({ mime: 'image/jpeg', data: s.split(',')[1] })) });
       if (alive) reviewSheet(r);
