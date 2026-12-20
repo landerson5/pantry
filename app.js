@@ -361,6 +361,7 @@ function scanSheet() {
   let shots = []; // { src, state: wait | reading | done | failed, n, why }
   let busy = '';
   let reading = false;
+  let slow = false;
   let alive = true;
   let awake = null;
   const found = new Map();
@@ -387,12 +388,14 @@ function scanSheet() {
     for (const s of shots) {
       if (!alive) break;
       if (s.state === 'done') continue;
-      s.state = 'reading'; s.why = ''; paint();
+      s.state = 'reading'; s.why = ''; slow = false; paint();
+      const timer = setTimeout(() => { slow = true; paint(); }, 14000);
       try {
         const r = await api('scan', { place, already: [...found.values()].map(x => x.name), images: [{ mime: 'image/jpeg', data: s.src.split(',')[1] }] });
         s.state = 'done'; s.n = r.found.length;
         merge(r.found);
       } catch (x) { s.state = 'failed'; s.why = x.message; }
+      clearTimeout(timer);
       paint();
     }
     reading = false;
@@ -424,7 +427,7 @@ function scanSheet() {
         h('img', { src: s.src, alt: 'Photo ' + (i + 1) + (started ? ', ' + say[s.state] : '') }), badge(s),
         !busy && !started && h('button', { 'aria-label': 'Remove photo ' + (i + 1), onclick: () => { shots.splice(i, 1); paint(); } }, h('span', {}, icon('x', 14)))))),
       busy && spin(busy),
-      reading && h('div', { role: 'status' }, h('h3', {}, 'Reading photo ' + now + ' of ' + shots.length), h('p', { class: 'soft small' }, 'Usually 5 to 10 seconds each. Keep this open.')),
+      reading && now > 0 && h('div', { role: 'status' }, h('h3', {}, 'Reading photo ' + now + ' of ' + shots.length), h('p', { class: 'soft small' }, slow ? 'This one is slow. Switching to another Gemini model if needed.' : 'Usually 5 to 10 seconds each. Keep this open.')),
       started && found.size > 0 && h('div', { class: 'stack', style: 'gap:8px' }, h('p', { class: 'small soft' }, plural(found.size, 'item') + ' so far'),
         h('div', { class: 'items' }, [...found.values()].reverse().map(x => h('span', { class: 'item' }, x.name)))),
       !reading && failed.length > 0 && h('div', { class: 'oops', role: 'alert' }, plural(failed.length, 'photo') + ' could not be read. ' + failed[0].why),
