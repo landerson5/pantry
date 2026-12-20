@@ -571,7 +571,7 @@ function qr(text) {
   if (!window.qrcode) return null;
   const q = window.qrcode(0, 'M');
   q.addData(text); q.make();
-  return h('div', { class: 'qr' }, h('img', { src: q.createDataURL(6, 0), alt: 'QR code with the app link' }));
+  return h('div', { class: 'qr' }, h('img', { src: q.createDataURL(6, 24), alt: 'QR code with the app link' }));
 }
 
 /* ---------- frame ---------- */

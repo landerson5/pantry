@@ -129,7 +129,7 @@ label.field > * { font-weight: 400; }
 @keyframes spin { to { transform: rotate(1turn); } }
 .busy { display: flex; align-items: center; gap: 12px; background: var(--panel); border-radius: 16px; padding: 16px; margin-bottom: 20px; }
 .oops { background: var(--beet-wash); color: var(--beet); border-radius: 14px; padding: 12px 14px; }
-.qr { background: #fff; border-radius: 14px; padding: 12px; width: 220px; max-width: 100%; }
+.qr { background: #fff; border-radius: 14px; width: 232px; max-width: 100%; overflow: hidden; }
 .qr svg, .qr img { width: 100%; height: auto; display: block; }
 
 #toast { position: fixed; left: 12px; right: 12px; bottom: calc(env(safe-area-inset-bottom) + 108px); z-index: 30; display: flex; justify-content: center; pointer-events: none; }
