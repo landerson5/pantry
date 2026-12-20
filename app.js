@@ -209,7 +209,8 @@ async function getIdeas(text) {
 function eatView() {
   const ready = inStock().filter(i => i.ready && !i.check).sort(byName);
   const R = S.ideas;
-  const list = (R && R.ideas) || [];
+  // Hide ideas that need something you have since finished.
+  const list = ((R && R.ideas) || []).map((x, i) => [x, i]).filter(([x]) => x.uses.every(u => { const it = byId(u.id); return it && it.status !== 'out'; }));
   const hasRules = S.people.length > 1 && S.people.some(p => p.rules);
   return [
     h('form', { class: 'ask', onsubmit: e => { e.preventDefault(); document.activeElement.blur(); getIdeas(); } },
@@ -220,7 +221,7 @@ function eatView() {
     ui.ideaError && h('div', { class: 'oops section', role: 'alert' }, ui.ideaError),
     ui.thinking && spin('Looking through ' + plural(inStock().length, 'item') + '. This usually takes about 10 seconds.'),
     GROUPS.map(([g, title, sub]) => {
-      const cards = ui.thinking ? [] : list.map((x, i) => [x, i]).filter(([x]) => x.group === g);
+      const cards = ui.thinking ? [] : list.filter(([x]) => x.group === g);
       const grab = g === 'now' && ready.length > 0;
       if (!cards.length && !grab) return null;
       return h('section', { class: 'section' }, h('h2', {}, title, sub && h('span', {}, sub)),
