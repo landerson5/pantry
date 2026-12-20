@@ -66,7 +66,7 @@ async function api(action, data) {
 
 /* ---------- state ---------- */
 let S = { rev: '', items: [], people: [], places: ['Fridge', 'Freezer', 'Pantry'], categories: [], ideas: null };
-const ui = { tab: 'eat', place: 'All', q: '', kind: 'meal', only: 'both', ask: '', open: -1, thinking: false, ideaError: '', loaded: false };
+const ui = { tab: 'eat', place: 'All', q: '', kind: 'meal', only: 'both', ask: '', open: -1, thinking: false, ideaError: '', loaded: false, hidden: '' };
 const byId = id => S.items.find(i => i.id === id);
 const inStock = () => S.items.filter(i => i.status !== 'out');
 const byName = (a, b) => a.name.localeCompare(b.name);
@@ -127,6 +127,8 @@ function done(r, ops) {
   }]);
   toast(r.summary, acts);
 }
+
+ui.hidden = store.get('pantry.hidden') || '';
 
 let toastTimer;
 function toast(text, acts = []) {
@@ -203,14 +205,18 @@ async function getIdeas(text) {
   try {
     const r = await api('ideas', { kind: ui.kind, text: ui.ask, only: ui.only });
     S.ideas = r.result;
-  } catch (e) { ui.ideaError = e.message; }
+  } catch (e) { ui.ideaError = e.message; if (e.code === 'nofit') hideIdeas(); }
   ui.thinking = false; draw();
 }
+/* Puts the current ideas away on this device. New ones show as usual. */
+function hideIdeas() { if (S.ideas) { ui.hidden = S.ideas.at; store.set('pantry.hidden', ui.hidden); } }
 function eatView() {
   const ready = inStock().filter(i => i.ready && !i.check).sort(byName);
-  const R = S.ideas;
+  const R = S.ideas && S.ideas.at !== ui.hidden ? S.ideas : null;
   // Hide ideas that need something you have since finished.
   const list = ((R && R.ideas) || []).map((x, i) => [x, i]).filter(([x]) => x.uses.every(u => { const it = byId(u.id); return it && it.status !== 'out'; }));
+  // Once they ask for something specific, only answers to that belong on the screen. The plain list of grab-and-go food does not.
+  const asked = ui.thinking ? ui.ask.trim() : list.length > 0 && R.text;
   const hasRules = S.people.length > 1 && S.people.some(p => p.rules);
   return [
     h('form', { class: 'ask', onsubmit: e => { e.preventDefault(); document.activeElement.blur(); getIdeas(); } },
@@ -220,15 +226,16 @@ function eatView() {
       h('button', { class: 'btn main wide', type: 'submit', disabled: ui.thinking }, ui.thinking ? 'Thinking' : 'Get ideas')),
     ui.ideaError && h('div', { class: 'oops section', role: 'alert' }, ui.ideaError),
     ui.thinking && spin('Looking through ' + plural(inStock().length, 'item') + '. This usually takes about 10 seconds.'),
+    !ui.thinking && list.length > 0 && h('div', { class: 'results' },
+      h('p', {}, h('b', {}, (R.kind === 'snack' ? 'Snack' : 'Meal') + ' ideas' + (R.text ? ' for “' + R.text + '”' : '')), h('span', { class: 'soft small' }, when(R.at) + (R.by ? ' by ' + R.by : ''))),
+      h('button', { class: 'btn mini', onclick: () => { hideIdeas(); ui.ask = ''; draw(); } }, 'Clear')),
     GROUPS.map(([g, title, sub]) => {
       const cards = ui.thinking ? [] : list.filter(([x]) => x.group === g);
-      const grab = g === 'now' && ready.length > 0;
+      const grab = g === 'now' && ready.length > 0 && !asked;
       if (!cards.length && !grab) return null;
       return h('section', { class: 'section' }, h('h2', {}, title, sub && h('span', {}, sub)),
         cards.map(([x, i]) => ideaCard(x, i)), grab && grabChips(ready, list.length && !ui.thinking ? 5 : 12));
     }),
-    !ui.thinking && list.length > 0 && h('p', { class: 'soft small' },
-      (R.kind === 'snack' ? 'Snack' : 'Meal') + ' ideas' + (R.text ? ' for “' + R.text + '”' : '') + ', ' + when(R.at) + (R.by ? ' by ' + R.by : '') + '.'),
   ];
 }
 function grabChips(ready, cap) {
