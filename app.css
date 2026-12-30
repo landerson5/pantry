@@ -72,6 +72,21 @@ svg { display: block; flex: none; }
 .results { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
 .results p { display: grid; min-width: 0; overflow-wrap: anywhere; }
 
+/* one answer */
+.hero { display: grid; gap: 2px; width: 100%; text-align: left; padding: 20px 20px 21px; border-radius: 18px; background: var(--leaf); color: var(--leaf-ink); margin-bottom: 14px; }
+.hero b { font-size: 25px; font-weight: 700; letter-spacing: -.01em; line-height: 1.15; }
+.pick { background: var(--leaf-wash); border-radius: 18px; padding: 18px; display: grid; gap: 12px; margin-bottom: 14px; }
+.pick .top { margin: -8px 0 -10px; min-height: 44px; }
+.pick h2 { font-size: 27px; letter-spacing: -.02em; line-height: 1.15; display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: baseline; overflow-wrap: anywhere; }
+.pick h2 span { font-size: 16px; font-weight: 550; letter-spacing: 0; white-space: nowrap; }
+.pick .soft { color: var(--ink); opacity: .78; }
+.pick ol { padding-left: 20px; display: grid; gap: 7px; }
+.pick .btn:not(.main) { background: var(--panel); }
+.pick .btn { white-space: normal; padding: 0 10px; }
+.check .line b span { display: block; font-size: 14px; font-weight: 450; }
+@media (max-width: 899px) { .check .line b:has(span) { flex-basis: 100%; } }
+.item small.aged { background: var(--beet-wash); color: var(--beet); border-radius: 6px; padding: 1px 6px; }
+
 /* items stand on a glass shelf; a low item is a nearly empty jar */
 .shelf { margin-bottom: 20px; }
 .shelf h3 { font-size: 14px; color: var(--soft); margin-bottom: 8px; }
@@ -157,6 +172,9 @@ body.sheeted #toast { bottom: auto; top: calc(env(safe-area-inset-top) + 12px); 
   .columns { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; align-items: start; }
   .columns > div > h2 { margin-bottom: 12px; }
   .bar { left: 50%; right: auto; transform: translateX(-50%); bottom: calc(env(safe-area-inset-bottom) + 18px); width: 270px; grid-template-columns: 1fr 84px 1fr; border: 1px solid var(--line); border-radius: 24px; padding: 6px 10px; }
+  .pick { padding: 22px; }
+  .pick h2 { font-size: 34px; }
+  .pick ol { font-size: 18px; }
   .veil { align-items: center; }
   .sheet { border-radius: 24px; }
 }

@@ -49,7 +49,7 @@ function readLink(hash) {
 }
 async function api(action, data) {
   const url = window.PANTRY_API || 'https://script.google.com/macros/s/' + link.s + '/exec';
-  const slow = action === 'say' || action === 'ideas' || action === 'scan';
+  const slow = action === 'say' || action === 'ideas' || action === 'scan' || action === 'picks';
   const stop = new AbortController();
   const clock = setTimeout(() => stop.abort(), slow ? 200000 : 45000);
   let out;
@@ -65,10 +65,14 @@ async function api(action, data) {
 }
 
 /* ---------- state ---------- */
-let S = { rev: '', items: [], people: [], places: ['Fridge', 'Freezer', 'Pantry'], categories: [], ideas: null };
-const ui = { tab: 'eat', place: 'All', q: '', kind: 'meal', only: 'both', ask: '', open: -1, thinking: false, ideaError: '', loaded: false, hidden: '' };
+let S = { rev: '', items: [], people: [], places: ['Fridge', 'Freezer', 'Pantry'], categories: [], ideas: null, picks: { at: '', list: [] }, tonight: null };
+const ui = { tab: 'eat', place: 'All', q: '', kind: 'meal', only: 'both', ask: '', open: -1, thinking: false, ideaError: '', loaded: false, hidden: '', picking: false, passed: [], pickError: '' };
 const byId = id => S.items.find(i => i.id === id);
 const inStock = () => S.items.filter(i => i.status !== 'out');
+/* Food past its usual time stays on the list but out of every suggestion. */
+const daysHere = i => Math.floor((Date.now() - Date.parse(i.added)) / 864e5);
+const isOld = i => i.limit > 0 && daysHere(i) >= i.limit;
+const usable = i => i.status !== 'out' && !i.check && !isOld(i);
 const byName = (a, b) => a.name.localeCompare(b.name);
 function take(state) {
   if (!state) return;
@@ -82,6 +86,8 @@ async function refresh() {
   try {
     const r = await api('state', { rev: S.rev });
     if (!r.same && !pending) take(r.state);
+    if (ui.day !== foodDay(Date.now())) draw(); // an iPad left on the counter overnight
+    prepPicks();
   } catch (e) {
     if (e.code === 'key') return connect(e.message);
     if (!ui.loaded) { ui.loaded = true; draw(); }
@@ -94,10 +100,13 @@ async function change(ops, opts = {}) {
   for (const o of ops) {
     const it = byId(o.id);
     if (!it) continue;
-    if (o.op === 'gone' || o.op === 'low' || o.op === 'have') {
-      it.status = o.op === 'gone' ? 'out' : o.op; it.check = '';
-      it.buy = o.op !== 'have' && (it.staple || it.buy);
+    const to = { gone: 'out', low: 'low', have: 'have', add: o.status || 'have' }[o.op];
+    if (to) {
+      if (o.op === 'add' || (it.status === 'out' && to !== 'out')) it.added = new Date().toISOString();
+      it.status = to; it.check = '';
+      it.buy = to !== 'have' && (it.staple || it.buy);
     }
+    if (o.op === 'fresh') { it.added = new Date().toISOString(); it.check = ''; }
     if (o.op === 'keep') it.check = '';
     if (o.op === 'buy') it.buy = true;
     if (o.op === 'unbuy') it.buy = false;
@@ -170,6 +179,8 @@ const spin = text => h('div', { class: 'busy' }, h('span', { class: 'spin' }), h
 function itemSheet(it) {
   const act = op => { shut(); change([{ op, id: it.id }]); };
   sheet(it.name, h('div', { class: 'stack' },
+    isOld(it) && h('div', { class: 'check', style: 'margin:0' }, h('p', {}, keeps(it) + ' Pantry leaves it out of ideas.'),
+      h('div', { class: 'line' }, oldButtons(it, shut))),
     h('div', { class: 'two' },
       h('button', { class: 'btn big low', onclick: () => act(it.status === 'low' ? 'have' : 'low') }, it.status === 'low' ? 'Plenty left' : 'Running low'),
       h('button', { class: 'btn big gone', onclick: () => act('gone') }, 'All gone')),
@@ -208,22 +219,93 @@ async function getIdeas(text) {
   } catch (e) { ui.ideaError = e.message; if (e.code === 'nofit') hideIdeas(); }
   ui.thinking = false; draw();
 }
+/* "Just pick": one dinner at a time, ready before anyone asks. The list is made in the background. */
+const foodDay = t => new Date(new Date(t).getTime() - 4 * 36e5).toDateString(); // a day ends at 4 in the morning
+const tonight = () => (S.tonight && foodDay(S.tonight.at) === foodDay(Date.now()) ? S.tonight : null);
+const goodPicks = () => ((S.picks && S.picks.list) || []).filter(x => x.uses.every(u => { const it = byId(u.id); return it && usable(it); }));
+function passed() {
+  if (ui.passed.day !== foodDay(Date.now())) {
+    let old = null;
+    try { old = JSON.parse(store.get('pantry.passed') || 'null'); } catch (e) { old = null; }
+    ui.passed = old && old.day === foodDay(Date.now()) ? old : { day: foodDay(Date.now()), titles: [] };
+  }
+  return ui.passed.titles;
+}
+const nextPick = () => goodPicks().find(x => !passed().includes(x.title));
+let prepping = false, preppedAt = 0;
+function prepPicks() {
+  if (prepping || ui.picking || !S.rev || tonight() || Date.now() - preppedAt < 15 * 60000) return;
+  const stock = inStock().filter(usable);
+  const P = S.picks || { at: '', list: [] };
+  const newFood = stock.filter(i => i.added > P.at).length;
+  const recent = P.at && Date.now() - new Date(P.at) < 20 * 36e5;
+  if (stock.length < 5 || (recent && goodPicks().length > 1 && newFood < 4)) return;
+  getPicks(false);
+}
+async function getPicks(force) {
+  if (prepping) return;
+  prepping = true; preppedAt = Date.now(); ui.pickError = '';
+  if (ui.picking) draw();
+  try { take((await api('picks', { force, skip: passed() })).state); } catch (e) { ui.pickError = e.message; }
+  prepping = false;
+  if (ui.picking) draw();
+}
+function justPick() {
+  ui.picking = true; ui.pickError = ''; draw();
+  if (!nextPick() && !passed().length) getPicks(true);
+}
+async function choose(what, x) {
+  const before = S.tonight;
+  S.tonight = what.clear ? null : Object.assign({}, x, { at: new Date().toISOString(), by: (S.people[link.u] || {}).name });
+  ui.picking = !!(what.clear && !what.eaten); draw();
+  pending++;
+  try { const r = await api('choose', what); pending--; take(r.state); } catch (e) { pending--; S.tonight = before; ui.picking = false; toast(e.message); draw(); }
+}
+function pickCard() {
+  const T = tonight();
+  const uses = x => h('p', { class: 'soft' }, 'Uses ' + x.uses.map(u => (byId(u.id) || u).name).join(', ') + '.');
+  const steps = x => x.steps.length > 0 && h('ol', {}, x.steps.map(t => h('li', {}, t)));
+  if (T) {
+    return h('section', { class: 'pick' }, h('p', { class: 'soft small' }, 'Tonight' + (T.by ? ', picked by ' + T.by : '')),
+      h('h2', {}, T.title, !T.order && h('span', {}, T.minutes + ' min')), !T.order && uses(T), steps(T),
+      h('div', { class: 'two' }, T.order ? h('button', { class: 'btn', onclick: () => choose({ clear: true, eaten: true }) }, 'Done')
+        : h('button', { class: 'btn main', onclick: () => madeSheet(T, () => choose({ clear: true, eaten: true })) }, 'We made this'),
+      h('button', { class: 'btn', onclick: () => choose({ clear: true }) }, 'Change it')));
+  }
+  if (!ui.picking) {
+    return h('button', { class: 'hero', onclick: justPick }, h('b', {}, 'Just pick'), h('span', {}, 'One easy dinner from what we have'));
+  }
+  const close = h('button', { class: 'icon-btn', 'aria-label': 'Close', onclick: () => { ui.picking = false; draw(); } }, icon('x'));
+  const x = nextPick();
+  if (x) {
+    return h('section', { class: 'pick' }, h('div', { class: 'top' }, h('p', { class: 'soft small' }, x.favorite ? 'One of ' + x.favorite + '’s go-to meals' : 'How about'), close),
+      h('h2', {}, x.title, h('span', {}, x.minutes + ' min')), uses(x),
+      h('div', { class: 'two' }, h('button', { class: 'btn main big', onclick: () => choose({ id: x.id }, x) }, 'Let’s have this'),
+        h('button', { class: 'btn big', onclick: () => { passed().push(x.title); store.set('pantry.passed', JSON.stringify(ui.passed)); draw(); } }, 'Not that')));
+  }
+  if (prepping) return h('section', { class: 'pick' }, h('div', { class: 'row' }, h('span', { class: 'spin' }), h('span', { class: 'grow' }, 'Picking. This usually takes about 10 seconds.'), close));
+  return h('section', { class: 'pick' }, h('div', { class: 'top' }, h('p', { class: 'soft small' }, ui.pickError || 'No more easy ones from this list'), close),
+    h('h2', {}, 'Order in tonight?'),
+    h('div', { class: 'two' }, h('button', { class: 'btn main big', onclick: () => choose({ order: true }, { title: 'Order in', order: true, uses: [], steps: [], missing: [] }) }, 'Order in'),
+      h('button', { class: 'btn big', onclick: () => getPicks(true) }, ui.pickError ? 'Try again' : 'Show more')));
+}
 /* Puts the current ideas away on this device. New ones show as usual. */
 function hideIdeas() { if (S.ideas) { ui.hidden = S.ideas.at; store.set('pantry.hidden', ui.hidden); } }
 function eatView() {
-  const ready = inStock().filter(i => i.ready && !i.check).sort(byName);
+  const ready = inStock().filter(i => i.ready && usable(i)).sort(byName);
   const R = S.ideas && S.ideas.at !== ui.hidden ? S.ideas : null;
   // Hide ideas that need something you have since finished.
-  const list = ((R && R.ideas) || []).map((x, i) => [x, i]).filter(([x]) => x.uses.every(u => { const it = byId(u.id); return it && it.status !== 'out'; }));
+  const list = ((R && R.ideas) || []).map((x, i) => [x, i]).filter(([x]) => x.uses.every(u => { const it = byId(u.id); return it && it.status !== 'out' && !isOld(it); }));
   // Once they ask for something specific, only answers to that belong on the screen. The plain list of grab-and-go food does not.
   const asked = ui.thinking ? ui.ask.trim() : list.length > 0 && R.text;
   const hasRules = S.people.length > 1 && S.people.some(p => p.rules);
   return [
+    pickCard(),
     h('form', { class: 'ask', onsubmit: e => { e.preventDefault(); document.activeElement.blur(); getIdeas(); } },
       seg('Kind', [['meal', 'Meal'], ['snack', 'Snack']], ui.kind, v => { ui.kind = v; draw(); }),
       h('input', { id: 'ask', value: ui.ask, maxlength: '300', enterkeyhint: 'go', 'aria-label': 'Anything specific?', placeholder: ui.kind === 'snack' ? 'Anything specific? Like savory' : 'Anything specific? Like no oven', oninput: e => { ui.ask = e.target.value; } }),
       hasRules && seg('Who is eating', [['both', 'Everyone'], ['me', 'Just me']], ui.only, v => { ui.only = v; draw(); }),
-      h('button', { class: 'btn main wide', type: 'submit', disabled: ui.thinking }, ui.thinking ? 'Thinking' : 'Get ideas')),
+      h('button', { class: 'btn wide', type: 'submit', disabled: ui.thinking }, ui.thinking ? 'Thinking' : 'Get ideas')),
     ui.ideaError && h('div', { class: 'oops section', role: 'alert' }, ui.ideaError),
     ui.thinking && spin('Looking through ' + plural(inStock().length, 'item') + '. This usually takes about 10 seconds.'),
     !ui.thinking && list.length > 0 && h('div', { class: 'results' },
@@ -260,10 +342,10 @@ function ideaCard(x, i) {
         h('button', { class: 'btn mini main', onclick: () => madeSheet(x) }, x.group === 'now' ? 'We ate this' : 'We made this'),
         x.missing.length > 0 && h('button', { class: 'btn mini', onclick: () => change(x.missing.map(name => ({ op: 'buy', name }))) }, 'Add missing to list'))));
 }
-function madeSheet(x) {
+function madeSheet(x, after) {
   const pick = {};
   const rows = x.uses.map(u => byId(u.id)).filter(i => i && i.status !== 'out');
-  if (!rows.length) return toast('Those items are already off the shelf.');
+  if (!rows.length) { if (after) after(); return toast('Those items are already off the shelf.'); }
   rows.forEach(it => { pick[it.id] = x.uses.find(u => u.id === it.id).finishes ? 'gone' : it.status; });
   const box = h('div', { class: 'stack' });
   const paint = () => box.replaceChildren(...rows.map(it => h('div', { class: 'stack', style: 'gap:6px' }, h('h3', {}, it.name),
@@ -273,19 +355,34 @@ function madeSheet(x) {
     class: 'btn main wide', onclick: () => {
       const ops = rows.filter(it => pick[it.id] !== it.status).map(it => ({ op: pick[it.id], id: it.id }));
       shut();
-      if (ops.length) change(ops, { source: 'cooked' }); else toast('Enjoy. Nothing changed.');
+      const saved = ops.length ? change(ops, { source: 'cooked' }) : (toast('Enjoy. Nothing changed.'), Promise.resolve(true));
+      if (after) saved.then(ok => ok && after());
     },
   }, 'Save')));
 }
 
 /* ---------- kitchen ---------- */
-const chip = it => h('button', { class: 'item' + (it.status === 'low' ? ' low' : ''), onclick: () => itemSheet(it) }, it.name, it.status === 'low' && h('small', {}, 'low'));
+const chip = it => h('button', { class: 'item' + (it.status === 'low' ? ' low' : ''), onclick: () => itemSheet(it) }, it.name, it.status === 'low' && h('small', {}, 'low'), isOld(it) && h('small', { class: 'aged' }, 'old?'));
+const keeps = it => 'On the list ' + plural(daysHere(it), 'day') + '. Usually keeps ' + it.limit + '.';
+function oldButtons(it, first) {
+  const b = (text, o) => h('button', { class: 'btn mini', onclick: () => { if (first) first(); change([Object.assign({ id: it.id }, o)]); } }, text);
+  return [b('Gone', { op: 'gone' }), it.risk ? b('It’s a new one', { op: 'add', status: it.status }) : b('Still good', { op: 'fresh' }),
+    it.category === 'Meat & fish' && b('Froze it', { op: 'edit', place: 'Freezer' })];
+}
+function oldBox() {
+  const over = i => daysHere(i) / i.limit;
+  const list = inStock().filter(isOld).sort((a, b) => (b.risk - a.risk) || over(b) - over(a));
+  if (!list.length) return null;
+  return h('section', { class: 'check' }, h('h2', {}, 'Too old to use?'), h('p', { class: 'small' }, 'Pantry leaves these out of ideas until you say.'),
+    list.slice(0, 3).map(it => h('div', { class: 'line' }, h('b', {}, it.name, h('span', {}, keeps(it))), oldButtons(it))),
+    list.length > 3 && h('div', { class: 'rest' }, h('span', { class: 'small' }, (list.length - 3) + ' more after these')));
+}
 function shelves(items) {
   return S.categories.map(c => [c, items.filter(i => i.category === c).sort(byName)]).filter(x => x[1].length)
     .map(([c, list]) => h('section', { class: 'shelf' }, h('h3', {}, c), h('div', { class: 'items' }, list.map(chip))));
 }
 function checkBox() {
-  const list = inStock().filter(i => i.check).sort(byName);
+  const list = inStock().filter(i => i.check && !isOld(i)).sort(byName);
   if (!list.length) return null;
   const b = (text, op, it) => h('button', { class: 'btn mini', onclick: () => change([{ op, id: it.id }], { quiet: op === 'keep' }) }, text);
   return h('section', { class: 'check' }, h('h2', {}, 'Still have these?'), h('p', { class: 'small' }, 'They were not in the last photos.'),
@@ -307,11 +404,11 @@ function kitchenView() {
   const add = q && !all.some(i => i.name.toLowerCase() === q) && h('button', { class: 'btn', style: 'margin-bottom:18px', onclick: () => editSheet({ name: ui.q.trim(), place: ui.place === 'All' ? 'Pantry' : ui.place, category: 'Other' }) }, 'Add “' + ui.q.trim() + '”');
   const place = p => shelves(all.filter(i => i.place === p && hit(i)));
   if (wide.matches) {
-    return [checkBox(), h('div', { class: 'section' }, searchBox()), add,
+    return [oldBox(), checkBox(), h('div', { class: 'section' }, searchBox()), add,
       all.length ? h('div', { class: 'columns' }, S.places.map(p => h('div', {}, h('h2', {}, p), place(p).length ? place(p) : h('p', { class: 'soft small' }, q ? 'No match' : 'Nothing yet')))) : emptyBox()];
   }
   const shown = S.places.filter(p => ui.place === 'All' || ui.place === p);
-  return [checkBox(),
+  return [oldBox(), checkBox(),
     h('div', { class: 'stack', style: 'margin-bottom:20px' }, searchBox(),
       seg('Place', [['All', 'All'], ...S.places.map(p => [p, p])], ui.place, v => { ui.place = v; draw(); })),
     add,
@@ -335,7 +432,7 @@ function listView() {
     h('form', { class: 'row', style: 'margin-bottom:12px', onsubmit: add },
       h('input', { id: 'new', class: 'grow', placeholder: 'Add to the list', 'aria-label': 'Add to the list', enterkeyhint: 'done', maxlength: '200' }), h('button', { class: 'btn', type: 'submit' }, 'Add')),
     buy.length ? h('div', { class: 'section' }, buy.map(it => h('button', {
-      class: 'list-line', 'aria-label': 'Got ' + it.name, onclick: e => { e.currentTarget.classList.add('on'); change([{ op: 'have', id: it.id }]); },
+      class: 'list-line', 'aria-label': 'Got ' + it.name, onclick: e => { e.currentTarget.classList.add('on'); change([{ op: 'add', id: it.id }]); },
     }, h('span', { class: 'box' }, icon('tick', 18)), h('span', { class: 'grow' }, it.name), it.status === 'low' && h('span', { class: 'soft small' }, 'low'))))
       : h('p', { class: 'soft section' }, 'The list is empty. Anything marked “Always keep stocked” lands here when it runs low.'),
     maybe.length > 0 && h('section', { class: 'section' }, h('h2', {}, 'Low or finished'), h('div', { class: 'items' },
@@ -455,12 +552,14 @@ function reviewSheet(r) {
   const seen = r.found.filter(x => !x.isNew);
   const keep = new Map(fresh.map(x => [x, x.sure]));
   const missing = new Map(r.missing.map(x => [x, 'flag']));
+  // Seeing an old container again does not make it fresh, so ask.
+  const aged = new Map(seen.filter(x => { const it = byId(x.id); return it && isOld(it); }).map(x => [x, 'same']));
   const body = h('div', { class: 'stack' });
   const line = x => h('button', { class: 'list-line' + (keep.get(x) ? ' on' : ''), role: 'checkbox', 'aria-checked': String(keep.get(x)), onclick: () => { keep.set(x, !keep.get(x)); paint(); } },
     h('span', { class: 'box' }, icon('tick', 18)), h('span', { class: 'grow' }, x.name), h('span', { class: 'soft small' }, !x.sure ? 'not sure' : x.status === 'low' ? 'low' : ''));
   const save = () => {
     const ops = fresh.filter(x => keep.get(x)).map(x => (x.id ? { op: x.status, id: x.id } : { op: 'add', name: x.name, category: x.category, place: r.place, status: x.status, ready: x.ready }));
-    seen.forEach(x => { const was = byId(x.id); ops.push({ op: x.status === 'low' ? 'low' : was && was.status === 'low' ? 'keep' : 'have', id: x.id }); });
+    seen.forEach(x => { const was = byId(x.id); if (aged.get(x) === 'new') return ops.push({ op: 'add', id: x.id, status: x.status }); ops.push({ op: x.status === 'low' ? 'low' : was && was.status === 'low' ? 'keep' : 'have', id: x.id }); });
     missing.forEach((op, x) => ops.push({ op, id: x.id }));
     shut();
     if (!ops.length) return toast('Nothing to save.');
@@ -474,6 +573,9 @@ function reviewSheet(r) {
     !r.found.length && h('p', {}, 'No food found in those photos. Try closer, brighter shots.'),
     fresh.length > 0 && h('section', {}, h('h3', {}, 'New'), fresh.map(line)),
     seen.length > 0 && h('p', { class: 'soft' }, 'Already on the list: ' + seen.map(x => x.name + (x.status === 'low' ? ' (low)' : '')).join(', ') + '.'),
+    aged.size > 0 && h('section', { class: 'stack' }, h('h3', {}, 'Is this a new one?'), h('p', { class: 'soft small' }, 'These have been on the list longer than they usually keep.'),
+      [...aged].map(([x, v]) => h('div', { class: 'row' }, h('span', { class: 'grow' }, x.name),
+        h('div', { style: 'width:168px' }, seg(x.name, [['same', 'Same one'], ['new', 'New']], v, n => { aged.set(x, n); paint(); }))))),
     missing.size > 0 && h('section', { class: 'stack' }, h('h3', {}, 'Did not spot these'), h('p', { class: 'soft small' }, 'They stay on the list unless you say they are gone.'),
       [...missing].map(([x, v]) => h('div', { class: 'row' }, h('span', { class: 'grow' }, x.name),
         h('div', { style: 'width:216px' }, seg(x.name, [['keep', 'Have it'], ['flag', 'Ask later'], ['gone', 'Gone']].map(([a, b]) => [a, b]), v, n => { missing.set(x, n); paint(); }))))),
@@ -553,6 +655,7 @@ function voiceSheet() {
       const r = await api('say', data);
       take(r.state);
       if (!alive) { if (r.summary) done(r); return; }
+      if (r.pick) { shut(); ui.tab = 'eat'; if (r.summary) done(r); return justPick(); }
       if (r.ideas) { shut(); ui.tab = 'eat'; if (/snack/i.test(r.ideas)) ui.kind = 'snack'; else if (/meal|dinner|lunch|breakfast/i.test(r.ideas)) ui.kind = 'meal'; draw(); if (r.summary) done(r); return getIdeas(r.ideas); }
       if (r.summary && !r.reply) { shut(); return done(r); }
       if (r.summary) done(r);
@@ -588,7 +691,7 @@ function voiceSheet() {
       (live || mode === 'starting') && h('button', { id: 'ear', class: 'ear', 'aria-label': 'Stop and send', disabled: mode === 'starting', onclick: () => stop && stop() }, icon('mic', 52)),
       (live || mode === 'starting') && h('p', { id: 'earText', style: 'text-align:center;font-weight:600' }, mode === 'starting' ? 'Turning on the microphone' : 'Go ahead, I am listening.'),
       mode === 'working' && spin('Updating the list'),
-      mode !== 'working' && h('p', { class: 'soft small', style: 'text-align:center' }, '“We finished the milk and we are low on rice.” “I bought eggs.” “I want a savory snack.”'),
+      mode !== 'working' && h('p', { class: 'soft small', style: 'text-align:center' }, '“We finished the milk and we are low on rice.” “I bought eggs.” “What are we eating?”'),
       mode === 'type' && h('form', { class: 'stack', onsubmit: e => { e.preventDefault(); if (typed.trim()) { error = ''; send({ text: typed.trim() }); } } },
         h('textarea', { 'aria-label': 'What changed?', placeholder: 'What changed?', oninput: e => { typed = e.target.value; } }, typed),
         h('div', { class: 'two' }, h('button', { class: 'btn', type: 'button', onclick: start }, icon('mic', 20), 'Talk'), h('button', { class: 'btn main', type: 'submit' }, 'Send'))),
@@ -601,7 +704,7 @@ function voiceSheet() {
 
 /* ---------- settings ---------- */
 function settingsSheet() {
-  const people = S.people.map(p => Object.assign({}, p));
+  const people = S.people.map(p => Object.assign({}, p, { favorites: (p.favorites || []).join('\n') }));
   const linkBox = h('div', { class: 'stack' });
   const fill = () => linkBox.replaceChildren(h('button', { class: 'btn', onclick: show }, 'Set up another device'));
   const show = async () => {
@@ -618,8 +721,9 @@ function settingsSheet() {
   sheet('Settings', h('div', { class: 'stack' },
     people.map((p, i) => h('div', { class: 'stack' },
       h('label', { class: 'field' }, 'Name', h('input', { value: p.name, maxlength: '24', oninput: e => { p.name = e.target.value; } })),
-      h('label', { class: 'field' }, 'Foods to avoid and other food rules', h('textarea', { maxlength: '400', placeholder: 'For example: no peanuts, vegetarian on weekdays', oninput: e => { p.rules = e.target.value; } }, p.rules)))),
-    h('button', { class: 'btn main wide', onclick: async () => { try { take((await api('people', { people })).state); shut(); toast('Saved.'); } catch (e) { toast(e.message); } } }, 'Save'),
+      h('label', { class: 'field' }, 'Foods to avoid and other food rules', h('textarea', { maxlength: '400', placeholder: 'For example: no peanuts, vegetarian on weekdays', oninput: e => { p.rules = e.target.value; } }, p.rules)),
+      h('label', { class: 'field' }, 'Go-to meals, one per line', h('textarea', { rows: '4', maxlength: '600', placeholder: 'Five to eight dinners you already like', oninput: e => { p.favorites = e.target.value; } }, p.favorites)))),
+    h('button', { class: 'btn main wide', onclick: async () => { try { take((await api('people', { people })).state); shut(); toast('Saved.'); preppedAt = 0; prepPicks(); } catch (e) { toast(e.message); } } }, 'Save'),
     linkBox,
     S.lastModel && h('p', { class: 'soft small' }, 'Last answer came from ' + S.lastModel + '.')));
 }
@@ -639,8 +743,10 @@ function draw() {
   const active = document.activeElement;
   const keep = active && active.id && $('app').contains(active) && 'selectionStart' in active ? [active.id, active.value, active.selectionStart, active.selectionEnd] : null;
   const buyCount = S.items.filter(i => i.buy).length;
+  const oldCount = inStock().filter(isOld).length;
+  ui.day = foodDay(Date.now());
   const big = wide.matches;
-  const tab = (id, ic, text, fn) => h('button', { 'aria-current': ui.tab === id && !big ? 'page' : null, onclick: fn || (() => { ui.tab = id; scrollTo(0, 0); draw(); }) }, icon(ic), text, id === 'list' && buyCount > 0 && h('span', { class: 'count' }, buyCount));
+  const tab = (id, ic, text, fn) => h('button', { 'aria-current': ui.tab === id && !big ? 'page' : null, onclick: fn || (() => { ui.tab = id; scrollTo(0, 0); draw(); }) }, icon(ic), text, id === 'list' && buyCount > 0 && h('span', { class: 'count' }, buyCount), id === 'kitchen' && oldCount > 0 && h('span', { class: 'count', 'aria-label': oldCount + ' to check' }, oldCount));
   const gear = h('button', { class: 'icon-btn', 'aria-label': 'Settings', onclick: settingsSheet }, icon('gear'));
   const head = t => h('header', { class: 'top' }, h('h1', {}, t), gear);
   const wait = !ui.loaded && spin('Opening the kitchen');
